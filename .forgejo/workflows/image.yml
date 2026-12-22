@@ -1,0 +1,100 @@
+# Image build on our Forgejo runners (pattern of dab-dc/tgm-cpytrader): tests
+# first, then Podman on the runner VM builds the Containerfile for amd64,
+# smoke-tests it against PostgreSQL 17 like the "oci" job of
+# .github/workflows/package.yml, and pushes to Zot on the registry Pi:
+# img.dab-dc.eu/dab-dc/diysca (digitaldefence ADR-0065).
+#
+# Tags: on a release tag v1.2.3 the version from pyproject.toml (1.2.3; the
+# job fails if tag and pyproject disagree); on main and on pull requests to
+# main sha-<7 chars>.
+name: image
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+env:
+  REGISTRY: img.dab-dc.eu
+  NAMESPACE: dab-dc
+  IMAGE: diysca
+
+jobs:
+  image:
+    # Podman on the runner VM (rootless containers can't build images)
+    runs-on: vm-root
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Tag
+        id: tag
+        run: |
+          set -e
+          img="$REGISTRY/$NAMESPACE/$IMAGE"
+          version="$(python3 -c 'import tomllib;print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')"
+          if [ "${{ github.ref_type }}" = tag ]; then
+            if [ "${{ github.ref_name }}" != "v$version" ]; then
+              echo "::error::Tag ${{ github.ref_name }} does not match version $version in pyproject.toml"
+              exit 1
+            fi
+            tag="$version"
+          else
+            tag="sha-$(git rev-parse --short=7 HEAD)"
+          fi
+          echo "image=$img" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "$img:$tag"
+
+      - name: Build (linux/amd64)
+        run: |
+          podman build --platform linux/amd64 -f Containerfile -t "${{ steps.tag.outputs.image }}:${{ steps.tag.outputs.tag }}" \
+            --label org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }} \
+            --label org.opencontainers.image.revision=$(git rev-parse HEAD) \
+            --label org.opencontainers.image.version=${{ steps.tag.outputs.version }} \
+            .
+
+      - name: Smoke test (PostgreSQL 17, /healthz, auth)
+        run: |
+          set -e
+          # Own names and ports: other jobs on this VM share Podman
+          n="ci-${{ github.run_id }}"
+          pgport=$((20000 + ${{ github.run_id }} % 10000)); webport=$((pgport + 10000))
+          trap 'podman logs "$n-app" 2>/dev/null | tail -40; podman rm -f "$n-app" "$n-pg" >/dev/null 2>&1 || true' EXIT
+          podman run -d --name "$n-pg" -p 127.0.0.1:$pgport:5432 \
+            -e POSTGRES_USER=diysca -e POSTGRES_PASSWORD=diysca docker.io/library/postgres:17
+          for i in $(seq 1 30); do podman exec "$n-pg" pg_isready -U diysca && break; sleep 1; done
+          podman run -d --name "$n-app" --network host \
+            -e DIYSCA_WEB_USER=admin -e DIYSCA_WEB_PASSWORD=ci-smoke-test \
+            -e DIYSCA_DATABASE_URL=postgresql://diysca:diysca@127.0.0.1:$pgport/diysca \
+            "${{ steps.tag.outputs.image }}:${{ steps.tag.outputs.tag }}" diysca serve --port $webport
+          ok=
+          for i in $(seq 1 60); do curl -fsS http://127.0.0.1:$webport/healthz && { ok=1; break; }; sleep 1; done
+          test -n "$ok"
+          curl -fsS -u admin:ci-smoke-test http://127.0.0.1:$webport/findings >/dev/null
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:$webport/findings)" = 401
+          podman exec "$n-app" diysca --version
+          podman exec "$n-pg" psql -U diysca -c '\dt' | grep findings
+
+      - name: Push
+        env:
+          IMG_PUSH_PASSWORD: ${{ secrets.IMG_PUSH_PASSWORD }}
+        run: |
+          set -e
+          # Own login file: other jobs on this VM run as the same user
+          authdir="$(mktemp -d)"
+          trap 'rm -rf "$authdir"' EXIT
+          export REGISTRY_AUTH_FILE="$authdir/auth.json"
+          echo "$IMG_PUSH_PASSWORD" | podman login "$REGISTRY" -u ci --password-stdin
+          ref="${{ steps.tag.outputs.image }}:${{ steps.tag.outputs.tag }}"
+          podman push --digestfile "$authdir/digest" "$ref"
+          echo "pushed $ref@$(cat "$authdir/digest")"
+
+      - name: Clean up the runner
+        if: always()
+        run: |
+          podman rmi -f "${{ steps.tag.outputs.image }}:${{ steps.tag.outputs.tag }}" >/dev/null 2>&1 || true
+          # Only layers older than a day: another repo's build may be running
+          podman image prune -f --filter until=24h >/dev/null
