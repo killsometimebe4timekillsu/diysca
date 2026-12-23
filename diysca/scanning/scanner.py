@@ -17,7 +17,7 @@ from diysca.scanning.feeds import (
     osv_ecosystem,
     refresh_kev,
 )
-from diysca.scanning import windows
+from diysca.scanning import hints, windows
 from diysca.scanning.inventory import load_inventory
 from diysca.scanning import binaries
 from diysca.scanning.langpkgs import lang_script, merge_lang, parse_lang_output
@@ -114,22 +114,26 @@ def store_results(host_id: int, facts: HostFacts, ecosystem: str | None, repo_ve
         seen = set()
         for cd in all_cands:
             seen.add((cd.ecosystem, cd.package, cd.vuln_id))
+            os_pkg = not cd.ecosystem
+            status = "inactive" if os_pkg and hints.kernel_not_running(cd.binaries, facts.kernel) else "open"
+            hint = "obsolete" if os_pkg and hints.obsolete(cd.binaries, repo_versions, repo_status) else None
             c.execute("""INSERT INTO findings(host_id,package,version,source_name,ecosystem,location,binaries,osv_ids,summary,
-                           vuln_id,cve,fixed_version,repo_version,fix_in_repo,severity,cvss_score,status,first_seen,last_seen)
-                         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'open',?,?)
+                           vuln_id,cve,fixed_version,repo_version,fix_in_repo,severity,cvss_score,status,hint,first_seen,last_seen)
+                         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                          ON CONFLICT(host_id,ecosystem,package,vuln_id) DO UPDATE SET
                            version=excluded.version, location=excluded.location, binaries=excluded.binaries,
                            osv_ids=excluded.osv_ids, summary=excluded.summary, fixed_version=excluded.fixed_version,
                            repo_version=excluded.repo_version, fix_in_repo=excluded.fix_in_repo,
                            severity=CASE WHEN excluded.severity='UNKNOWN' THEN findings.severity ELSE excluded.severity END,
                            cvss_score=COALESCE(excluded.cvss_score, findings.cvss_score),
-                           status=CASE WHEN findings.status='ignored' THEN 'ignored' ELSE 'open' END,
+                           status=CASE WHEN findings.status='ignored' THEN 'ignored' ELSE excluded.status END,
+                           hint=excluded.hint,
                            resolved_at=NULL, resolved_version=NULL, resolution=NULL,
                            last_seen=excluded.last_seen""",
                       (host_id, cd.package, cd.version, cd.package, cd.ecosystem, cd.location or None,
                        ",".join(cd.binaries), ",".join(cd.osv_ids), cd.summary[:500], cd.vuln_id,
                        cd.vuln_id if cd.vuln_id.startswith("CVE-") else None, cd.fixed_version, cd.repo_version,
-                       int(cd.fix_in_repo), cd.severity, cd.cvss_score, now, now))
+                       int(cd.fix_in_repo), cd.severity, cd.cvss_score, status, hint, now, now))
         # what is installed now, to tell "upgraded" from "removed"
         installed: dict[tuple[str, str], str] = {}
         for p in facts.packages:
@@ -137,7 +141,8 @@ def store_results(host_id: int, facts: HostFacts, ecosystem: str | None, repo_ve
             installed.setdefault(("", p.name), p.version)
         for p in lang_pkgs:
             installed[(p.ecosystem, p.name)] = p.version
-        for row in c.execute("SELECT id, ecosystem, package, version, vuln_id FROM findings WHERE host_id=? AND status='open'",
+        for row in c.execute("""SELECT id, ecosystem, package, version, vuln_id FROM findings
+                                WHERE host_id=? AND status IN ('open','inactive')""",
                              (host_id,)).fetchall():
             kind = "lang" if row["ecosystem"] else "os"
             if kind in evaluated and (row["ecosystem"], row["package"], row["vuln_id"]) not in seen:

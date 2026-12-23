@@ -37,3 +37,11 @@
 <td>{{ r.pkg_count }}</td><td class="muted mono">{{ r.file }}</td></tr>
 {% else %}<tr><td colspan="7" class="muted">No repositories found. They are read at the next scan.</td></tr>{% endfor %}</table>
 {% endmacro %}
+
+{# What fixes a finding when it is not "upgrade the package" (scanning/hints.py) #}
+{% macro fix_hint(f) -%}
+{% if f.status == 'inactive' %} <span class="tag" title="Package of a kernel that is not running: remove the old kernel, or it matters again after booting it">kernel not running</span>
+{%- elif f.hint == 'obsolete' %} <span class="tag" title="No repo of this system offers the package any more (left over from a release upgrade): remove it">remove package</span>
+{%- elif f.ecosystem and f.fixed_version %} <span class="tag" title="Bundled in an application or binary: fixed by a new release of what ships it, not by the OS">needs upstream release</span>
+{%- endif %}
+{%- endmacro %}

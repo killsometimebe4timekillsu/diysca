@@ -14,7 +14,7 @@
     <option value="upstream" {{ 'selected' if args.fix=='upstream' }}>released, not in my repos</option>
     <option value="none" {{ 'selected' if args.fix=='none' }}>no fix yet</option></select></label>
   <label>Approval<select name="approval"><option value="">any</option><option value="approved" {{ 'selected' if args.approval=='approved' }}>approved, in progress</option><option value="unapproved" {{ 'selected' if args.approval=='unapproved' }}>not approved</option></select></label>
-  <label>Status<select name="status">{% for s in ['open','ignored','resolved','all'] %}<option {{ 'selected' if args.status==s }}>{{ s }}</option>{% endfor %}</select></label>
+  <label>Status<select name="status">{% for s in ['open','inactive','ignored','resolved','all'] %}<option {{ 'selected' if args.status==s }}>{{ s }}</option>{% endfor %}</select></label>
   <label>Type<select name="eco"><option value="">all</option><option value="os" {{ 'selected' if args.eco=='os' }}>OS packages</option><option value="lang" {{ 'selected' if args.eco=='lang' }}>language packages</option>
     {% for e in ['PyPI','npm','Maven','RubyGems','Go','crates.io','Packagist'] %}<option {{ 'selected' if args.eco==e }}>{{ e }}</option>{% endfor %}</select></label>
   <label>Kind<select name="kind"><option value="">all</option><option value="host" {{ 'selected' if args.kind=='host' }}>hosts</option><option value="container" {{ 'selected' if args.kind=='container' }}>container images</option></select></label>
@@ -42,7 +42,7 @@
 <td>{{ m.sev(f.severity) }} {% if f.cvss_score %}<span class="muted">{{ '%.1f'|format(f.cvss_score) }}</span>{% endif %} {% if f.kev %}<span class="kev">KEV</span>{% endif %}</td>
 <td><a href="/findings/{{ f.id }}">{{ f.vuln_id }}</a><br><small class="muted">{{ f.osv_ids.replace(',', ', ') if f.osv_ids and f.osv_ids != f.vuln_id }}</small></td>
 <td><a href="/systems/{{ f.host_id }}">{{ f.host_name }}</a></td>
-<td>{% if f.ecosystem %}<span class="tag">{{ f.ecosystem }}</span> {% endif %}{{ f.package }}<br><small class="muted">{{ f.binaries.replace(',', ', ') if f.binaries }}{{ f.location or '' }}</small></td>
+<td>{% if f.ecosystem %}<span class="tag">{{ f.ecosystem }}</span> {% endif %}{{ f.package }}{{ m.fix_hint(f) }}<br><small class="muted">{{ f.binaries.replace(',', ', ') if f.binaries }}{{ f.location or '' }}</small></td>
 <td class="mono">{{ f.version }}</td><td class="mono">{{ f.fixed_version or '–' }}</td>
 {% if f.ecosystem %}<td class="muted">n/a</td>{% else %}<td class="mono {{ 'ok' if f.fix_in_repo else ('bad' if f.fixed_version) }}">{{ f.repo_version or '–' }}{{ ' ✔' if f.fix_in_repo }}</td>{% endif %}
 <td>{{ f.status }}{% if f.mitigation_status in ('approved','claimed','running') %} <a class="tag" href="/mitigations/{{ f.mitigation_id }}" title="approved for mitigation">#{{ f.mitigation_id }} {{ f.mitigation_status }}</a>{% endif %}</td>

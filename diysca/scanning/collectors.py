@@ -220,7 +220,7 @@ def parse_deb822(text: str) -> list[Repo]:
             return
         if "deb" not in stanza.get("types", "").split():
             return
-        if stanza.get("enabled", "yes").lower() == "no":
+        if stanza.get("enabled", "yes").strip().lower() in ("no", "false", "0"):  # apt takes all three
             return
         for uri in stanza.get("uris", "").split():
             for suite in stanza.get("suites", "").split():

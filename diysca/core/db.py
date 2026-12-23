@@ -83,11 +83,12 @@ CREATE TABLE IF NOT EXISTS findings (
   vuln_id TEXT NOT NULL, cve TEXT,
   fixed_version TEXT, repo_version TEXT, fix_in_repo INTEGER DEFAULT 0,
   severity TEXT, cvss_score REAL, kev INTEGER DEFAULT 0,
-  status TEXT DEFAULT 'open',        -- open | resolved | ignored
+  status TEXT DEFAULT 'open',        -- open | inactive (kernel not running) | resolved | ignored
   first_seen TEXT, last_seen TEXT, resolved_at TEXT,
   resolved_version TEXT,             -- installed version when the finding went away
   resolution TEXT,                   -- upgraded | removed | not-affected
   epss REAL,                         -- EPSS probability (0..1), when an epss source is configured
+  hint TEXT,                         -- obsolete = no repo offers the package: remove it (scanning/hints.py)
   mitigation_id BIGINT,              -- latest mitigation the finding was approved in
   UNIQUE(host_id, ecosystem, package, vuln_id)
 );
@@ -172,6 +173,7 @@ ADDED_COLUMNS = [
     ("findings", "resolution", "TEXT"),
     ("findings", "epss", "REAL"),
     ("findings", "mitigation_id", "BIGINT"),
+    ("findings", "hint", "TEXT"),
     ("patch_runs", "actor", "TEXT"), ("patch_runs", "approver", "TEXT"), ("patch_runs", "approved_at", "TEXT"),
     ("patch_runs", "executor", "TEXT"), ("patch_runs", "status", "TEXT"), ("patch_runs", "hosts", "TEXT"),
     ("patch_runs", "findings", "INTEGER"), ("patch_runs", "cves", "TEXT"), ("patch_runs", "mitigation_id", "BIGINT"),
