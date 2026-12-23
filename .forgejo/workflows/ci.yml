@@ -1,0 +1,61 @@
+# Tests on our Forgejo runners (same as .github/workflows/ci.yml, which
+# Forgejo ignores now that .forgejo/workflows exists): pytest with SQLite and
+# with a PostgreSQL 17 service.
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  test:
+    name: test (${{ matrix.db }})
+    runs-on: debian-13
+    container:
+      # Same Python as the Containerfile; the full image has git
+      image: docker.io/library/python:3.12-bookworm@sha256:1881c05f01b230414fa4b1fc23f0ac4890a34d1ebdfddbf8e06324dc0bf02ff3
+    strategy:
+      fail-fast: false
+      matrix:
+        db: [postgres, sqlite]
+    services:
+      postgres:
+        image: docker.io/library/postgres:17@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57
+        env:
+          POSTGRES_USER: diysca
+          POSTGRES_PASSWORD: diysca
+          POSTGRES_DB: diysca
+    env:
+      # The service is reached by its name from the job container
+      DIYSCA_TEST_DATABASE_URL: ${{ matrix.db == 'postgres' && 'postgresql://diysca:diysca@postgres:5432/diysca' || '' }}
+    steps:
+      # No Node.js in this image, so no actions/checkout: plain git with the
+      # job's token
+      - name: Checkout
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q .
+          git remote add origin "${{ github.server_url }}/${{ github.repository }}.git"
+          git -c http.extraHeader="Authorization: token $TOKEN" fetch -q --depth 1 origin "+${{ github.sha }}:refs/ci/head"
+          git checkout -q refs/ci/head
+          git log -1 --oneline
+
+      - name: Wait for PostgreSQL
+        if: matrix.db == 'postgres'
+        run: |
+          python - <<'EOF'
+          import socket, time
+          for _ in range(60):
+              try:
+                  socket.create_connection(("postgres", 5432), 2).close(); break
+              except OSError:
+                  time.sleep(1)
+          else:
+              raise SystemExit("postgres not reachable")
+          EOF
+
+      - run: pip install -q ".[dev]"
+      - run: pytest -q

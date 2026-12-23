@@ -1,14 +1,14 @@
 # OCI image. Build with any OCI builder:
 #   podman build -t diysca -f Containerfile .     |  buildah bud -t diysca .
 #   (docker/nerdctl/kaniko/BuildKit work the same way)
-FROM docker.io/library/python:3.12-slim AS build
+FROM docker.io/library/python:3.12-slim@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14 AS build
 WORKDIR /src
 COPY pyproject.toml README.md ./
 COPY diysca ./diysca
 RUN python -m venv /opt/diysca && /opt/diysca/bin/pip install --no-cache-dir ".[zstd]"
 # For dynamic/vaulted inventories via the real ansible-inventory, add: && /opt/diysca/bin/pip install ansible-core
 
-FROM docker.io/library/python:3.12-slim
+FROM docker.io/library/python:3.12-slim@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14
 LABEL org.opencontainers.image.title="diysca" \
       org.opencontainers.image.description="Poor man's DIY CVE scanner" \
       org.opencontainers.image.source="https://github.com/killsometimebe4timekillsu/diysca" \
