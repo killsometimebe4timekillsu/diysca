@@ -696,10 +696,16 @@ class BulkOSVClient:
         return out
 
     async def query_ids(self, queries: list[dict]) -> list[list[str]]:
-        from diysca.scanning.correlate import evaluate
-        out = []
         for eco in {q["package"]["ecosystem"] for q in queries}:
             await self.ensure(eco)
+        # A system's few thousand packages, each read from the database and matched here: minutes of CPU on a
+        # large host. Off the event loop, or /healthz stops answering and the liveness probe kills the scan.
+        return await asyncio.to_thread(self._match_ids, queries)
+
+    @staticmethod
+    def _match_ids(queries: list[dict]) -> list[list[str]]:
+        from diysca.scanning.correlate import evaluate
+        out = []
         for q in queries:
             eco, name, ver = q["package"]["ecosystem"], q["package"]["name"], q["version"]
             t = eco_pkg_type(eco)
@@ -714,6 +720,10 @@ class BulkOSVClient:
         return out
 
     async def get_vuln(self, vid: str) -> dict:
+        return await asyncio.to_thread(self._vuln, vid)
+
+    @staticmethod
+    def _vuln(vid: str) -> dict:
         rows = db.q("SELECT raw FROM osv_bulk WHERE id=?", (vid,))
         if not rows:
             return {}
