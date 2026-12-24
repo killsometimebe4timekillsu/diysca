@@ -13,10 +13,14 @@ import json
 import logging
 import math
 import re
+import shutil
 import time
+import weakref
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 import httpx
+import msgspec
 
 from diysca.core import db
 from diysca.core.config import settings
@@ -206,59 +210,74 @@ class OSVClient:
         raise RuntimeError(f"OSV vuln {vid}: HTTP {r.status_code}")
 
 
-def store_vuln(v: dict):
-    if not v.get("id"):
+def store_vulns(vulns: list[dict]):
+    rows = []
+    for v in vulns:
+        if not v.get("id"):
+            continue
+        score, label, vector = vuln_severity(v)
+        cves = vuln_cves(v)
+        refs = [r.get("url") for r in v.get("references") or [] if r.get("url")][:20]
+        rows.append((v["id"], cves[0] if cves else None, json.dumps(cves), (v.get("summary") or "")[:500],
+                     (v.get("details") or "")[:4000], score, label, vector, v.get("published"), v.get("modified"),
+                     json.dumps(refs), json.dumps(v), db.now()))
+    if not rows:
         return
-    score, label, vector = vuln_severity(v)
-    cves = vuln_cves(v)
-    refs = [r.get("url") for r in v.get("references") or [] if r.get("url")][:20]
-    db.x("""INSERT INTO vulns(id,cve,aliases,summary,details,cvss_score,severity,cvss_vector,published,modified,refs,raw,fetched_at)
+    with db.tx() as c:
+        c.executemany("""INSERT INTO vulns(id,cve,aliases,summary,details,cvss_score,severity,cvss_vector,published,modified,refs,raw,fetched_at)
             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(id) DO UPDATE SET cve=excluded.cve, aliases=excluded.aliases, summary=excluded.summary,
               details=excluded.details, cvss_score=COALESCE(excluded.cvss_score, vulns.cvss_score),
               severity=CASE WHEN excluded.severity='UNKNOWN' THEN vulns.severity ELSE excluded.severity END,
               cvss_vector=excluded.cvss_vector, published=excluded.published, modified=excluded.modified,
-              refs=excluded.refs, raw=excluded.raw, fetched_at=excluded.fetched_at""",
-         (v["id"], cves[0] if cves else None, json.dumps(cves), (v.get("summary") or "")[:500],
-          (v.get("details") or "")[:4000], score, label, vector, v.get("published"), v.get("modified"),
-          json.dumps(refs), json.dumps(v), db.now()))
+              refs=excluded.refs, raw=excluded.raw, fetched_at=excluded.fetched_at""", rows)
 
 
-def cached_vuln(vid: str) -> dict | None:
-    row = db.q1("SELECT raw, fetched_at FROM vulns WHERE id=?", (vid,))
-    if not row:
-        return None
-    try:
-        age = datetime.now(timezone.utc) - datetime.fromisoformat(row["fetched_at"])
-    except Exception:
-        return None
-    if age > timedelta(hours=settings.vuln_cache_hours):
-        return None
-    return json.loads(row["raw"])
+def cached_vulns(ids: list[str], names: set[str] | None = None, stale: bool = False) -> dict[str, dict]:
+    """Records from earlier scans, unless they are older than vuln_cache_hours (stale: at any age)."""
+    out = {}
+    oldest = datetime.now(timezone.utc) - timedelta(hours=settings.vuln_cache_hours)
+    for i in range(0, len(ids), 500):
+        part = ids[i:i + 500]
+        for r in db.q(f"SELECT id, raw, fetched_at FROM vulns WHERE id IN ({','.join('?' * len(part))})", part):
+            try:
+                fresh = datetime.fromisoformat(r["fetched_at"]) >= oldest
+            except (TypeError, ValueError):
+                fresh = False
+            if fresh or stale:
+                out[r["id"]] = _only(json.loads(r["raw"]), names)
+    return out
 
 
-async def fetch_vulns(client: OSVClient, ids: set[str]) -> dict[str, dict]:
-    out, missing = {}, []
-    for vid in ids:
-        c = cached_vuln(vid)
-        if c is not None:
-            out[vid] = c
-        else:
-            missing.append(vid)
+def _only(v: dict, names: set[str] | None) -> dict:
+    if names is not None:
+        v["affected"] = [a for a in v.get("affected") or [] if a.get("package", {}).get("name") in names]
+    return v
+
+
+async def fetch_vulns(client: OSVClient, ids: set[str], names: set[str] | None = None) -> dict[str, dict]:
+    """names: keep only the `affected` entries of these packages. A kernel CVE has one for each of a hundred kernel
+    packages, which adds up to hundreds of MB for one system."""
+    # database work in batches and off the event loop, so the UI keeps answering
+    out = await asyncio.to_thread(cached_vulns, sorted(ids), names)
+    missing = sorted(ids - out.keys())
     sem = asyncio.Semaphore(16)
 
     async def one(vid):
         async with sem:
             try:
-                v = await client.get_vuln(vid)
+                return await client.get_vuln(vid)
             except Exception:
-                row = db.q1("SELECT raw FROM vulns WHERE id=?", (vid,))  # stale cache beats nothing
-                v = json.loads(row["raw"]) if row else {}
-            if v:
-                store_vuln(v)
-                out[vid] = v
+                return None
 
-    await asyncio.gather(*(one(v) for v in missing))
+    for i in range(0, len(missing), 200):
+        part = missing[i:i + 200]
+        got = dict(zip(part, await asyncio.gather(*(one(v) for v in part))))
+        await asyncio.to_thread(store_vulns, [v for v in got.values() if v])
+        failed = [vid for vid, v in got.items() if v is None]
+        if failed:  # stale cache beats nothing
+            got.update(await asyncio.to_thread(cached_vulns, failed, names, True))
+        out.update({vid: _only(v, names) for vid, v in got.items() if v})
     return out
 
 
@@ -407,9 +426,14 @@ def eco_pkg_type(eco: str) -> str:
     return "rpm"
 
 
+_KEEP = ("id", "aliases", "upstream", "related", "summary", "severity", "published", "modified", "withdrawn",
+         "database_specific", "references")
+_RECORD = msgspec.json.Decoder(dict[str, msgspec.Raw])
+_ENTRIES = msgspec.json.Decoder(list[msgspec.Raw])
+
+
 def _trim(v: dict, affected: list[dict]) -> dict:
-    keep = {k: v.get(k) for k in ("id", "aliases", "upstream", "related", "summary", "severity", "published", "modified",
-                                  "withdrawn", "database_specific", "references") if v.get(k)}
+    keep = {k: v.get(k) for k in _KEEP if v.get(k)}
     keep["details"] = (v.get("details") or "")[:2000]
     keep["references"] = (keep.get("references") or [])[:10]
     slim = []
@@ -425,9 +449,107 @@ def _trim(v: dict, affected: list[dict]) -> dict:
 STALE_DAYS = 14  # an OS or language feed whose newest change is older than this is out of date
 
 
+class _BulkBatch:
+    """Advisories on their way into osv_bulk, written every few MB.
+
+    `with` it: a thread writes one batch while the next one is read. Never more than two are in memory."""
+
+    MAX_BYTES = 8_000_000
+    MAX_ADVISORIES = 2000
+
+    def __init__(self):
+        self.files, self.rows, self.size = [], [], 0
+        self._writer = ThreadPoolExecutor(1, thread_name_prefix="osv-bulk")
+        self._writing = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, *_):
+        try:
+            if exc_type is None:
+                self.flush()
+                self._wait()
+        finally:
+            self._writer.shutdown()
+
+    def _wait(self):
+        if self._writing is not None:
+            self._writing.result()  # raises what the write raised
+
+    def add(self, eco: str, vid: str, crc: int, v: dict):
+        by_pkg: dict[str, list] = {}
+        for a in v.get("affected") or []:
+            pk = a.get("package") or {}
+            if eco_matches(pk.get("ecosystem", ""), eco):
+                name = pk.get("name") or ""
+                if eco == "PyPI":
+                    name = re.sub(r"[-_.]+", "-", name).lower()
+                if name:
+                    by_pkg.setdefault(name, []).append(a)
+        for name, affs in by_pkg.items():
+            raw = json.dumps(_trim(v, affs))
+            self.rows.append((eco, name, vid, raw))
+            self.size += len(raw)
+        self.files.append((eco, vid, crc, str(v.get("modified") or "") if by_pkg else ""))
+        if self.size >= self.MAX_BYTES or len(self.files) >= self.MAX_ADVISORIES:
+            self.flush()
+
+    def flush(self):
+        if self.files:
+            self._wait()
+            self._writing = self._writer.submit(self._write, self.files, self.rows)
+            self.files, self.rows, self.size = [], [], 0
+
+    @staticmethod
+    def _write(files: list, rows: list):
+        with db.tx() as c:
+            c.executemany("DELETE FROM osv_bulk WHERE ecosystem=? AND id=?", [f[:2] for f in files])
+            c.executemany("INSERT INTO osv_bulk VALUES (?,?,?,?) ON CONFLICT(ecosystem, package, id) DO NOTHING", rows)
+            c.executemany("""INSERT INTO osv_bulk_files VALUES (?,?,?,?) ON CONFLICT(ecosystem, id) DO UPDATE SET
+                             crc=excluded.crc, modified=excluded.modified""", files)
+
+
 def _parse_ts(s: str) -> datetime:
     d = datetime.fromisoformat(re.sub(r"(\.\d{6})\d+", r"\1", s.replace("Z", "+00:00")))
     return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+
+
+def _same_zip_ecosystems(eco: str) -> list[str]:
+    """Ecosystems to load together with `eco`, because they come out of the same zip: Ubuntu's Pro advisories, and
+    the other releases of the distro that are in use. One pass over the zip then serves all of them."""
+    from diysca.scanning.correlate import pro_ecosystem
+    ecos = [eco]
+    if ":" in eco:
+        ecos += [r["ecosystem"] for r in db.q("SELECT DISTINCT ecosystem FROM hosts WHERE ecosystem LIKE ? ORDER BY 1",
+                                              (eco.split(":")[0] + ":%",))]
+    return list(dict.fromkeys(e for x in ecos for e in (x, pro_ecosystem(x)) if e))
+
+
+def _advisory(raw: bytes, ecos: list[str]) -> dict:
+    """An OSV record with only the `affected` entries that can belong to one of `ecos`.
+
+    A record of a distro names every release and every binary package, megabytes for one kernel CVE. The entries
+    of other releases are skipped as bytes and never become Python objects."""
+    try:
+        if not any(":" in e for e in ecos):  # npm, PyPI, ...: small records, all of them wanted
+            return msgspec.json.decode(raw)
+        parts = _RECORD.decode(raw)
+        affected = _ENTRIES.decode(parts.pop("affected")) if "affected" in parts else []
+    except (msgspec.MsgspecError, UnicodeDecodeError):  # not a list, null, unusual JSON: the lenient way
+        return json.loads(raw)
+    marks = [rh_prefix(e).encode() if e.startswith("Red Hat:") else e.encode() for e in ecos]
+    v = {k: json.loads(bytes(x)) for k, x in parts.items() if k in _KEEP or k == "details"}
+    v["affected"] = [msgspec.json.decode(e) for e in map(bytes, affected) if any(m in e for m in marks)]
+    return v
+
+
+_loop_locks: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def _zip_lock(name: str) -> asyncio.Lock:
+    """One load per zip at a time, also when several scans (each with its own client) start together."""
+    return _loop_locks.setdefault(asyncio.get_running_loop(), {}).setdefault(name, asyncio.Lock())
 
 
 class BulkOSVClient:
@@ -442,36 +564,40 @@ class BulkOSVClient:
     def __init__(self, base: str | None = None):
         self.base = (base or settings.osv_bulk_url).rstrip("/")
         self.client = httpx.AsyncClient(timeout=600, follow_redirects=True, verify=settings.http_proxy_ca or True)
-        self._locks: dict[str, asyncio.Lock] = {}
 
     async def close(self):
         await self.client.aclose()
 
     async def ensure(self, eco: str, force: bool = False) -> int:
-        lock = self._locks.setdefault(eco, asyncio.Lock())
-        async with lock:
+        name = eco.split(":")[0]
+        async with _zip_lock(name):
             meta = db.q1("SELECT * FROM osv_bulk_meta WHERE ecosystem=?", (eco,))
             if meta and not force:
                 age = datetime.now(timezone.utc) - datetime.fromisoformat(meta["fetched_at"])
                 if age < timedelta(hours=settings.osv_bulk_hours):
                     return meta["count"]
-            zpath, tag = await self._download(eco.split(":")[0] if ":" in eco else eco, eco, force)
+            zpath, tag, whole = await self._download(name, eco, force)
             if meta and tag and meta["etag"] == tag and not force:
                 db.x("UPDATE osv_bulk_meta SET fetched_at=? WHERE ecosystem=?", (db.now(), eco))
                 return meta["count"]
-            n, newest = await asyncio.to_thread(self._load_zip, eco, zpath)
-            db.x("""INSERT INTO osv_bulk_meta VALUES (?,?,?,?) ON CONFLICT(ecosystem) DO UPDATE SET
-                    fetched_at=excluded.fetched_at, etag=excluded.etag, count=excluded.count""", (eco, db.now(), tag, n))
-            db.event("feed", f"OSV bulk {eco}: {n} package advisories loaded, newest change {newest[:10] or 'unknown'}")
-            if newest and datetime.now(timezone.utc) - _parse_ts(newest) > timedelta(days=STALE_DAYS):
-                msg = (f"OSV bulk {eco}: the newest advisory change is from {newest[:10]}, so this data is out of date "
-                       f"and new CVEs are missed. Check osv_bulk_url ({self.base}) or use osv_mode: api.")
-                log.warning(msg)
-                db.event("feed", msg)
-            return n
+            loaded = await asyncio.to_thread(self._load_zip, _same_zip_ecosystems(eco) if whole else [eco], zpath, force)
+            for e, (n, newest) in loaded.items():
+                self._loaded(e, tag, n, newest)
+            return loaded[eco][0]
+
+    def _loaded(self, eco: str, tag: str, n: int, newest: str):
+        db.x("""INSERT INTO osv_bulk_meta VALUES (?,?,?,?) ON CONFLICT(ecosystem) DO UPDATE SET
+                fetched_at=excluded.fetched_at, etag=excluded.etag, count=excluded.count""", (eco, db.now(), tag, n))
+        db.event("feed", f"OSV bulk {eco}: {n} package advisories loaded, newest change {newest[:10] or 'unknown'}")
+        if newest and datetime.now(timezone.utc) - _parse_ts(newest) > timedelta(days=STALE_DAYS):
+            msg = (f"OSV bulk {eco}: the newest advisory change is from {newest[:10]}, so this data is out of date "
+                   f"and new CVEs are missed. Check osv_bulk_url ({self.base}) or use osv_mode: api.")
+            log.warning(msg)
+            db.event("feed", msg)
 
     async def _download(self, name: str, eco: str, force: bool):
-        """-> (local zip, tag). `name` is the export to fetch: the whole ecosystem for distros ("Ubuntu", "Debian").
+        """-> (local zip, tag, whether it holds all releases). `name` is the export to
+        fetch: the whole ecosystem for distros ("Ubuntu", "Debian").
 
         OSV stopped updating the per-release exports ("Debian:12/all.zip", "Ubuntu:24.04:LTS/all.zip") in
         October 2024; they are still served, so a scanner using them silently missed every newer CVE. The
@@ -480,43 +606,41 @@ class BulkOSVClient:
         ecosystem one is missing."""
         from pathlib import Path
         from urllib.parse import quote
-        lock = self._locks.setdefault("zip:" + name, asyncio.Lock())
-        async with lock:
-            d = Path(settings.data_dir) / "osv"
-            d.mkdir(parents=True, exist_ok=True)
-            zpath = d / (name.replace(":", "_").replace(" ", "_") + ".zip")
-            if self.base.startswith("file://"):
-                root = Path(self.base[7:])
-                src = root / name / "all.zip"
-                if not src.exists():
-                    src = root / eco / "all.zip"
-                st = src.stat()
-                tag = f"{src}:{st.st_size}:{int(st.st_mtime)}"
-                if not (zpath.exists() and self._zip_tag(name) == tag):
-                    zpath.write_bytes(src.read_bytes())
-                    self._set_zip_tag(name, tag)
-                return zpath, tag
-            meta = db.q1("SELECT * FROM osv_bulk_meta WHERE ecosystem=?", ("zip:" + name,))
-            if meta and zpath.exists() and not force:
-                age = datetime.now(timezone.utc) - datetime.fromisoformat(meta["fetched_at"])
-                if age < timedelta(hours=settings.osv_bulk_hours):
-                    return zpath, meta["etag"]
-            url = f"{self.base}/{quote(name)}/all.zip"
-            headers = {"If-None-Match": meta["etag"]} if meta and meta["etag"] and zpath.exists() else {}
-            async with self.client.stream("GET", url, headers=headers) as r:
-                if r.status_code == 304:
-                    self._set_zip_tag(name, meta["etag"])
-                    return zpath, meta["etag"]
-                if r.status_code != 200:
-                    raise RuntimeError(f"OSV bulk {url}: HTTP {r.status_code}")
-                tmp = zpath.with_suffix(".part")
-                with open(tmp, "wb") as fh:
-                    async for chunk in r.aiter_bytes(1 << 20):
-                        fh.write(chunk)
-                tmp.replace(zpath)
-                tag = r.headers.get("etag") or f"{url}:{db.now()}"
-            self._set_zip_tag(name, tag)
-            return zpath, tag
+        d = Path(settings.data_dir) / "osv"
+        d.mkdir(parents=True, exist_ok=True)
+        zpath = d / (name.replace(":", "_").replace(" ", "_") + ".zip")
+        if self.base.startswith("file://"):
+            root = Path(self.base[7:])
+            src = root / name / "all.zip"
+            if not src.exists():
+                src = root / eco / "all.zip"
+            st = src.stat()
+            tag = f"{src}:{st.st_size}:{int(st.st_mtime)}"
+            if not (zpath.exists() and self._zip_tag(name) == tag):
+                shutil.copyfile(src, zpath)
+                self._set_zip_tag(name, tag)
+            return zpath, tag, src.parent.name == name
+        meta = db.q1("SELECT * FROM osv_bulk_meta WHERE ecosystem=?", ("zip:" + name,))
+        if meta and zpath.exists() and not force:
+            age = datetime.now(timezone.utc) - datetime.fromisoformat(meta["fetched_at"])
+            if age < timedelta(hours=settings.osv_bulk_hours):
+                return zpath, meta["etag"], True
+        url = f"{self.base}/{quote(name)}/all.zip"
+        headers = {"If-None-Match": meta["etag"]} if meta and meta["etag"] and zpath.exists() else {}
+        async with self.client.stream("GET", url, headers=headers) as r:
+            if r.status_code == 304:
+                self._set_zip_tag(name, meta["etag"])
+                return zpath, meta["etag"], True
+            if r.status_code != 200:
+                raise RuntimeError(f"OSV bulk {url}: HTTP {r.status_code}")
+            tmp = zpath.with_suffix(".part")
+            with open(tmp, "wb") as fh:
+                async for chunk in r.aiter_bytes(1 << 20):
+                    fh.write(chunk)
+            tmp.replace(zpath)
+            tag = r.headers.get("etag") or f"{url}:{db.now()}"
+        self._set_zip_tag(name, tag)
+        return zpath, tag, True
 
     @staticmethod
     def _zip_tag(name: str):
@@ -529,36 +653,47 @@ class BulkOSVClient:
                 fetched_at=excluded.fetched_at, etag=excluded.etag""", ("zip:" + name, db.now(), tag))
 
     @staticmethod
-    def _load_zip(eco: str, zpath) -> tuple[int, str]:
-        """-> (package advisories stored, newest `modified` of the advisories that apply to `eco`)."""
+    def _load_zip(ecos: list[str], zpath, force: bool = False) -> dict[str, tuple[int, str]]:
+        """Bring osv_bulk up to date with the zip, for each of `ecos` (all in this zip).
+        -> {ecosystem: (package advisories stored, newest `modified` of the advisories that apply to it)}.
+
+        The zip's directory has a checksum per advisory. Advisories whose checksum was stored by an earlier load are
+        not read again, so a refresh costs what changed. Written in small transactions: memory stays flat, the UI
+        gets its turn at the database, every advisory is replaced as a whole, and a load that was interrupted
+        continues where it stopped. A change to what _trim keeps only reaches advisories that are loaded again:
+        empty osv_bulk_files in a migration then."""
         import zipfile
-        rows = []
-        newest = ""
-        with zipfile.ZipFile(zpath) as zf:
-            for info in zf.infolist():
-                if not info.filename.endswith(".json"):
+        known: dict[str, dict[str, int]] = {}
+        for eco in ecos:
+            rows = [] if force else db.q("SELECT id, crc FROM osv_bulk_files WHERE ecosystem=?", (eco,))
+            known[eco] = {r["id"]: r["crc"] for r in rows}
+        with zipfile.ZipFile(zpath) as zf, _BulkBatch() as batch:
+            members = {i.filename[:-5]: i for i in zf.infolist() if i.filename.endswith(".json")}
+            for vid, info in members.items():
+                todo = [e for e in ecos if known[e].get(vid) != info.CRC]
+                if not todo:
                     continue
                 try:
-                    v = json.loads(zf.read(info))
+                    v = _advisory(zf.read(info), todo)
                 except Exception:
+                    log.warning("OSV bulk: %s in %s can't be read", info.filename, zpath)
                     continue
-                by_pkg: dict[str, list] = {}
-                for a in v.get("affected") or []:
-                    pk = a.get("package") or {}
-                    if eco_matches(pk.get("ecosystem", ""), eco):
-                        name = pk.get("name") or ""
-                        if eco == "PyPI":
-                            name = re.sub(r"[-_.]+", "-", name).lower()
-                        by_pkg.setdefault(name, []).append(a)
-                if by_pkg:
-                    newest = max(newest, str(v.get("modified") or ""))
-                for name, affs in by_pkg.items():
-                    if name:
-                        rows.append((eco, name, v["id"], json.dumps(_trim(v, affs))))
-        with db.tx() as c:
-            c.execute("DELETE FROM osv_bulk WHERE ecosystem=?", (eco,))
-            c.executemany("INSERT INTO osv_bulk VALUES (?,?,?,?) ON CONFLICT(ecosystem, package, id) DO NOTHING", rows)
-        return len(rows), newest
+                for eco in todo:
+                    batch.add(eco, vid, info.CRC, v)
+        out = {}
+        for eco in ecos:
+            stored = known.pop(eco).keys() or {r["id"] for r in db.q(  # first load by this version, or forced
+                "SELECT id FROM osv_bulk_files WHERE ecosystem=? UNION SELECT id FROM osv_bulk WHERE ecosystem=?",
+                (eco, eco))}
+            gone = [(eco, i) for i in sorted(stored - members.keys())]
+            for i in range(0, len(gone), 1000):
+                with db.tx() as c:
+                    c.executemany("DELETE FROM osv_bulk WHERE ecosystem=? AND id=?", gone[i:i + 1000])
+                    c.executemany("DELETE FROM osv_bulk_files WHERE ecosystem=? AND id=?", gone[i:i + 1000])
+            n = db.q1("SELECT COUNT(*) n FROM osv_bulk WHERE ecosystem=?", (eco,))["n"]
+            newest = db.q1("SELECT MAX(modified) m FROM osv_bulk_files WHERE ecosystem=?", (eco,))["m"]
+            out[eco] = (n, newest or "")
+        return out
 
     async def query_ids(self, queries: list[dict]) -> list[list[str]]:
         from diysca.scanning.correlate import evaluate

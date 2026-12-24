@@ -68,6 +68,10 @@ CREATE TABLE IF NOT EXISTS osv_bulk (       -- offline OSV mirror (osv_mode: bul
   PRIMARY KEY (ecosystem, package, id)
 );
 CREATE INDEX IF NOT EXISTS ix_osv_bulk_id ON osv_bulk(id);
+CREATE TABLE IF NOT EXISTS osv_bulk_files (  -- which advisories of the zip are loaded, to read only changed ones
+  ecosystem TEXT NOT NULL, id TEXT NOT NULL, crc BIGINT NOT NULL, modified TEXT,
+  PRIMARY KEY (ecosystem, id)
+);
 CREATE TABLE IF NOT EXISTS osv_bulk_meta (ecosystem TEXT PRIMARY KEY, fetched_at TEXT, etag TEXT, count INTEGER);
 CREATE TABLE IF NOT EXISTS nvd_cache (cve TEXT PRIMARY KEY, score REAL, severity TEXT, vector TEXT, description TEXT, fetched_at TEXT);
 CREATE TABLE IF NOT EXISTS kev (cve TEXT PRIMARY KEY, name TEXT, date_added TEXT, due_date TEXT, ransomware TEXT);

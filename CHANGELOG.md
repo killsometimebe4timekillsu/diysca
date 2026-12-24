@@ -4,6 +4,19 @@ All notable changes to diysca. The format follows [Keep a Changelog](https://kee
 versions follow [Semantic Versioning](https://semver.org/). Only tagged versions are published as releases on
 GitHub; the others are on `main` and in the packages that CI builds for each commit.
 
+## [0.2.9] - 2026-12-24
+
+### Changed
+- `osv_mode: bulk` needs far less memory and time. The export is loaded in small pieces, and a refresh only reads the
+  advisories that changed, by the checksums in the zip. On an Ubuntu 24.04 system the first scan went from 276 s and
+  a 3.0 GB peak to about 180 s and 430 MB. A refresh with 2 % changed advisories takes seconds instead of a full load.
+- The repo indexes, the language package search and the Go / Rust program search of a system run side by side over one
+  SSH connection. A repeat scan of the same system went from 22 s to 10 s. An sshd that allows one session at a time
+  (`MaxSessions 1`) still works; the commands then wait for each other.
+- Cached advisories are read and written in batches, off the event loop, so the UI answers during that work.
+- Memory goes back to the system after a scan (glibc).
+- New dependency: msgspec. New table `osv_bulk_files`; the first bulk refresh after the update reads everything once.
+
 ## [0.2.8] - 2026-11-17
 
 ### Added
@@ -129,6 +142,7 @@ First version (#1 to #13).
   and Kubernetes.
 - Grafana-style web UI; native packages, AppImage, Flatpak and an OCI image.
 
+[0.2.9]: https://github.com/killsometimebe4timekillsu/diysca/pull/29
 [0.2.8]: https://github.com/killsometimebe4timekillsu/diysca/pull/28
 [0.2.7]: https://github.com/killsometimebe4timekillsu/diysca/pull/26
 [0.2.6]: https://github.com/killsometimebe4timekillsu/diysca/pull/25

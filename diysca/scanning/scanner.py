@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import logging
 
 from diysca.core import db, events
@@ -163,12 +164,23 @@ def _host_lock(host_id: int) -> asyncio.Lock:
     return have[1]
 
 
+def _release_memory():
+    """Give the memory a scan needed back to the system. glibc otherwise keeps it for the life of the server."""
+    try:
+        ctypes.CDLL(None).malloc_trim(0)
+    except (AttributeError, OSError):  # musl, macOS
+        pass
+
+
 async def scan_host(host_id: int, client: OSVClient | None = None, send_alerts: bool = True,
                     with_containers: bool = True) -> dict:
     """Scan one system. Two scans of the same system never overlap: the second waits for the first (the scheduler
     and a click on Scan, or the rescan after a mitigation), so it always sees the state after it was asked."""
     async with _host_lock(host_id):
-        return await _scan_host(host_id, client, send_alerts, with_containers)
+        try:
+            return await _scan_host(host_id, client, send_alerts, with_containers)
+        finally:
+            await asyncio.to_thread(_release_memory)
 
 
 async def _scan_host(host_id: int, client: OSVClient | None, send_alerts: bool, with_containers: bool) -> dict:
@@ -194,24 +206,34 @@ async def _scan_host(host_id: int, client: OSVClient | None, send_alerts: bool, 
             facts = parse_collect_output(await t.run(COLLECT_SCRIPT))
             if not facts.packages:
                 raise RuntimeError("no package manager database found (dpkg/rpm/apk)")
-            repo_versions, repo_status = await collect_repo_versions(facts, t)
+            # The repo indexes and the two file searches don't need each other: run them side by side.
+            is_container = h["kind"] == "container"
+            paths = settings.container_lang_scan_paths if is_container else settings.lang_scan_paths
+            wait_for = [collect_repo_versions(facts, t)]
+            if settings.scan_languages:
+                wait_for.append(t.run(lang_script(paths), timeout=settings.lang_scan_timeout))
+                if settings.scan_binaries:
+                    wait_for.append(binaries.scan(t, settings.binary_scan_paths or paths, settings.lang_scan_timeout))
+            repos, lang_out, programs = [*await asyncio.gather(*wait_for, return_exceptions=True), None, None][:3]
+            if isinstance(repos, BaseException):
+                raise repos
+            repo_versions, repo_status = repos
             failed = [(r, err) for r, st, err, _n in repo_status if st == "error"]
             if failed:  # without its repos a system looks as if it had nothing to patch: say so
                 r, err = failed[0]
                 problems.append(f"{len(failed)} of {len(repo_status)} package repos could not be read, so fixes in "
                                 f"them are not seen (first: {r.url[:80]}: {err[:160]})")
             if settings.scan_languages:
-                paths = settings.lang_scan_paths if h["kind"] != "container" else settings.container_lang_scan_paths
                 try:
-                    lang_pkgs = parse_lang_output(await t.run(lang_script(paths), timeout=settings.lang_scan_timeout))
+                    if isinstance(lang_out, BaseException):
+                        raise lang_out
+                    lang_pkgs = parse_lang_output(lang_out)
                 except Exception as e:
                     problems.append(f"language package scan failed: {e}")
-                if settings.scan_binaries:
-                    try:
-                        lang_pkgs = merge_lang(lang_pkgs, await binaries.scan(
-                            t, settings.binary_scan_paths or paths, settings.lang_scan_timeout))
-                    except Exception as e:
-                        problems.append(f"Go / Rust program scan failed: {e}")
+                if isinstance(programs, Exception):
+                    problems.append(f"Go / Rust program scan failed: {programs}")
+                elif programs:
+                    lang_pkgs = merge_lang(lang_pkgs, programs)
             if with_containers and settings.scan_containers and h["kind"] != "container":
                 try:
                     containers = await discover_containers(t)

@@ -107,7 +107,8 @@ async def correlate(facts: HostFacts, ecosystem: str, client: OSVClient,
     for eco in [ecosystem] + ([pro] if pro else []):
         queries = [{"package": {"name": n, "ecosystem": eco}, "version": v} for n, v in keys]
         id_lists = await client.query_ids(queries)
-        passes.append((eco, id_lists, await fetch_vulns(client, {i for ids in id_lists for i in ids})))
+        passes.append((eco, id_lists, await fetch_vulns(client, {i for ids in id_lists for i in ids},
+                                                        {n for n, _ in keys})))
     # Ubuntu notices (USN-...) list every CVE of an update, also ones that never applied to this release or were
     # fixed earlier. Ubuntu's own per-CVE record (UBUNTU-CVE-...) says whether this version is affected, so a
     # notice only names the CVEs whose record matched too; with none left it stands under its own id.
