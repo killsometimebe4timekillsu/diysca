@@ -23,6 +23,7 @@ import socket
 import tarfile
 import time
 import zlib
+from itertools import chain
 import xml.etree.ElementTree as ET
 
 import httpx
@@ -152,22 +153,23 @@ class Fetcher:
 
 
 # ------------------------------------------------------------------ parsers
-def parse_apt_packages(text: str) -> dict[str, tuple[str, str]]:
-    """name -> (version, source) keeping the newest version."""
+def parse_apt_packages(text: str | bytes) -> dict[str, tuple[str, str]]:
+    """name -> (version, source) keeping the newest version. Read line by line: Ubuntu's universe index is 70 MB."""
+    data = text.encode() if isinstance(text, str) else text
     out: dict[str, tuple[str, str]] = {}
     name = ver = src = None
-    for line in text.splitlines() + [""]:
-        if not line.strip():
+    for raw in chain(io.BytesIO(data), (b"\n",)):
+        if raw.startswith(b"Package:"):
+            name = raw[8:].decode(errors="replace").strip()
+        elif raw.startswith(b"Version:"):
+            ver = raw[8:].decode(errors="replace").strip()
+        elif raw.startswith(b"Source:"):
+            src = raw[7:].decode(errors="replace").strip()
+        elif raw.isspace():
             if name and ver:
                 if name not in out or compare("deb", ver, out[name][0]) > 0:
                     out[name] = (ver, (src or name).split()[0])
             name = ver = src = None
-        elif line.startswith("Package:"):
-            name = line[8:].strip()
-        elif line.startswith("Version:"):
-            ver = line[8:].strip()
-        elif line.startswith("Source:"):
-            src = line[7:].strip()
     return out
 
 
@@ -266,7 +268,7 @@ async def fetch_repo_index(fetcher: Fetcher, repo: Repo, facts: HostFacts, base:
         merged: dict[str, tuple[str, str]] = {}
         for b in bases:
             _, data = await fetcher.get_first([b + ".xz", b + ".gz", b])
-            parsed = await asyncio.to_thread(lambda d=data: parse_apt_packages(d.decode(errors="replace")))
+            parsed = await asyncio.to_thread(parse_apt_packages, data)
             for n, (v, s) in parsed.items():
                 if n not in merged or compare("deb", v, merged[n][0]) > 0:
                     merged[n] = (v, s)

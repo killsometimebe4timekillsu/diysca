@@ -54,6 +54,8 @@ class SSHTransport(Transport):
                  password: str | None = None):
         self.host, self.port, self.user, self.key_file, self.password = host, port, user, key_file, password
         self.conn = None
+        self._connecting = asyncio.Lock()
+        self._active = 0  # commands running now: a scan runs up to three at a time over the one connection
 
     async def connect(self):
         kw = dict(host=self.host, port=self.port, username=self.user or settings.ssh_user or None,
@@ -71,13 +73,28 @@ class SSHTransport(Transport):
         return self
 
     async def run(self, cmd: str, binary: bool = False, timeout: int = 300):
-        if self.conn is None:
-            await self.connect()
+        while True:
+            async with self._connecting:
+                if self.conn is None:
+                    await self.connect()
+            self._active += 1
+            try:
+                return await self._run(cmd, binary, timeout)
+            except asyncssh.ChannelOpenError:
+                if self._active == 1:
+                    raise
+            finally:
+                self._active -= 1
+            while self._active:  # sshd allows fewer sessions at a time (MaxSessions): wait for the other commands
+                await asyncio.sleep(0.2)
+
+    async def _run(self, cmd: str, binary: bool, timeout: int):
         try:
             res = await asyncio.wait_for(
                 self.conn.run(cmd, check=False, encoding=None if binary else "utf-8", errors="replace"), timeout)
         except asyncio.TimeoutError:
-            await self.close()  # ends the remote command with the session, and the next run reconnects
+            if self._active == 1:  # else only this command's session ends: the others still need the connection
+                await self.close()  # ends the remote command with the session, and the next run reconnects
             raise RuntimeError(f"command timed out after {timeout} s") from None
         if res.exit_status not in (0, None) and not res.stdout:
             err = res.stderr if isinstance(res.stderr, str) else (res.stderr or b"").decode(errors="replace")

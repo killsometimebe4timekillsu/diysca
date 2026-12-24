@@ -41,8 +41,8 @@ for r in {p}; do [ -d "$r" ] && set -- "$@" "$r"; done
 [ $# -eq 0 ] && exit 0
 find "$@" -xdev \\( {prune} \\) -prune -o -type f -perm -100 -size +100k -print 2>/dev/null \\
   | head -n {max_files} | while IFS= read -r f; do
-  m=$(od -An -N 6 -tx1 "$f" 2>/dev/null | tr -d ' \\n')
-  [ "$m" = 7f454c460201 ] || continue  # ELF, 64-bit, little-endian
+  m=$(od -An -N 6 -tx1 "$f" 2>/dev/null)  # runs for every file, so no tr here
+  case "$m" in *7f*45*4c*46*02*01*) ;; *) continue ;; esac  # ELF, 64-bit, little-endian
   so=$(od -An -j 40 -N 8 -tu8 "$f" 2>/dev/null | tr -d ' \\n')
   se=$(od -An -j 58 -N 2 -tu2 "$f" 2>/dev/null | tr -d ' \\n')
   sn=$(od -An -j 60 -N 2 -tu2 "$f" 2>/dev/null | tr -d ' \\n')
