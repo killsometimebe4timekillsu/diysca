@@ -58,6 +58,7 @@ def test_resolve(monkeypatch):
 def test_versions():
     assert upstream.tag_version("v1.24.0") == "1.24.0"
     assert upstream.tag_version("v1.24.0-rc.1") == ""
+    assert upstream.tag_version("helm-chart%2F1.17.0") == "" and upstream.tag_version("syntax/v0.1.4") == ""
     assert upstream.tag_version("rockpi-sata-0.16") == "0.16"
     assert upstream.tag_version("release_2_3") == "2.3"
     assert upstream.upstream_part("1:1.23.0-1+rpt1") == "1.23.0"
@@ -114,7 +115,7 @@ def test_check_all_and_annotate(monkeypatch):
         if req.url.path == "/akgnah/rockpi-sata/tags.atom":
             return httpx.Response(200, text=atom("akgnah/rockpi-sata", "v0.13", "v0.16", "v0.17-rc1"))
         if req.url.path == "/grafana/alloy/releases.atom":
-            return httpx.Response(200, text=atom("grafana/alloy", "v1.23.0", "v1.22.2", "v1.24.0-rc.0"))
+            return httpx.Response(200, text=atom("grafana/alloy", "v1.23.0", "helm-chart%2F2.0.0", "v1.22.2", "v1.24.0-rc.0"))
         if req.url.host == "v.example":
             return httpx.Response(200, text='<a href="vt_2.0_arm64.deb">x</a> <a href="vt_2.1_arm64.deb">y</a>')
         return httpx.Response(500)

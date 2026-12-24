@@ -26,6 +26,7 @@ from __future__ import annotations
 import logging
 import re
 from html import unescape
+from urllib.parse import unquote
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -69,8 +70,10 @@ def resolve(package: str, homepage: str | None) -> dict | None:
 
 
 def tag_version(tag: str) -> str:
-    """v1.24.0 -> 1.24.0, rockpi-sata-0.16 -> 0.16, release_2_3 -> 2.3; pre-releases (v2.0.0-rc1) -> ""."""
-    if not tag or _PRERELEASE.search(tag):
+    """v1.24.0 -> 1.24.0, rockpi-sata-0.16 -> 0.16, release_2_3 -> 2.3; pre-releases (v2.0.0-rc1) and tags of
+    a sub-project (helm-chart/1.17.0, in feeds helm-chart%2F1.17.0) -> ""."""
+    tag = unquote(tag or "")
+    if not tag or "/" in tag or _PRERELEASE.search(tag):
         return ""
     m = _TAG_VERSION.search(tag)
     return m.group(1).replace("_", ".") if m else ""
