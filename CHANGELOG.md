@@ -4,6 +4,13 @@ All notable changes to diysca. The format follows [Keep a Changelog](https://kee
 versions follow [Semantic Versioning](https://semver.org/). Only tagged versions are published as releases on
 GitHub; the others are on `main` and in the packages that CI builds for each commit.
 
+## [Unreleased]
+
+### Fixed
+- A scan no longer blocks the web server. In `osv_mode: bulk` the advisory match of every package, and the matching in
+  general, ran on the event loop: on a large system for minutes, so `/healthz` stopped answering and a liveness probe
+  restarted diysca in the middle of every scheduled scan. Both run in a worker thread now.
+
 ## [0.2.9] - 2026-12-24
 
 ### Changed

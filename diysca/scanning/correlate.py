@@ -1,6 +1,7 @@
 """Correlate installed packages x repo contents x vulnerability data."""
 from __future__ import annotations
 
+import asyncio
 import re
 from dataclasses import dataclass, field
 
@@ -101,7 +102,6 @@ async def correlate(facts: HostFacts, ecosystem: str, client: OSVClient,
     pkg_type = facts.pkg_type
     units = query_units(facts)
     keys = list(units)
-    out: dict[tuple[str, str], Candidate] = {}
     pro = pro_ecosystem(ecosystem)
     passes = []
     for eco in [ecosystem] + ([pro] if pro else []):
@@ -109,6 +109,12 @@ async def correlate(facts: HostFacts, ecosystem: str, client: OSVClient,
         id_lists = await client.query_ids(queries)
         passes.append((eco, id_lists, await fetch_vulns(client, {i for ids in id_lists for i in ids},
                                                         {n for n, _ in keys})))
+    # matching every package against its advisories is CPU work: off the event loop, so the UI answers meanwhile
+    return await asyncio.to_thread(_match, passes, keys, units, pro, pkg_type, repo_versions)
+
+
+def _match(passes, keys, units, pro, pkg_type, repo_versions) -> list[Candidate]:
+    out: dict[tuple[str, str], Candidate] = {}
     # Ubuntu notices (USN-...) list every CVE of an update, also ones that never applied to this release or were
     # fixed earlier. Ubuntu's own per-CVE record (UBUNTU-CVE-...) says whether this version is affected, so a
     # notice only names the CVEs whose record matched too; with none left it stands under its own id.
