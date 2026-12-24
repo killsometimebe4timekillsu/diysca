@@ -59,6 +59,14 @@ class Settings:
     inventory_providers: list = field(default_factory=list)  # libvirt, proxmox, vsphere, openstack, kubernetes, ... see docs
     modules: list[str] = field(default_factory=list)  # optional modules to enable: alerting, mitigation, auth (default: all)
     sources: list = field(default_factory=list)  # extra vulnerability sources, see config.example.yml
+    local_packages: list = field(default_factory=list)  # packages installed by hand: where to look for updates
+    upstream_check: bool = True  # look up the newest release of packages installed by hand (GitHub, Forgejo, URL)
+    upstream_check_hours: float = 24
+    github_token: str = ""  # optional, raises GitHub's limit of 60 lookups an hour
+    distro_maintainers: list[str] = field(default_factory=lambda: [
+        "debian.org", "lists.debian.org", "ubuntu.com", "canonical.com", "raspberrypi.com", "raspberrypi.org",
+        "redhat.com", "fedoraproject.org", "almalinux.org", "rockylinux.org", "centos.org", "opensuse.org",
+        "suse.com", "suse.de", "alpinelinux.org", "proxmox.com"])  # who builds the distro: their packages are leftovers
     repo_managers: list = field(default_factory=list)  # aptly / pulp / foreman, see config.example.yml
 
     # API tokens for agents, CI/CD and MCP clients: {name: token}. Sent as "Authorization: Bearer <token>".

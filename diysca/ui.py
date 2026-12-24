@@ -188,10 +188,18 @@ def package_query(args: dict):
         p.append(eco)
     if args.get("upgradable"):
         where.append("pk.repo_version IS NOT NULL AND pk.repo_version != pk.version")
-    sql = f"""SELECT pk.*, h.name AS host_name,
+    if args.get("origin") in ("local", "leftover"):
+        where.append("pk.origin=?")
+        p.append(args["origin"])
+    elif args.get("origin") == "any":  # in none of the host's repos
+        where.append("pk.origin IS NOT NULL")
+    sql = f"""SELECT pk.*, h.name AS host_name, u.latest AS upstream_latest, u.url AS upstream_url,
+                u.error AS upstream_error, u.checked_at AS upstream_checked_at,
                 (SELECT COUNT(*) FROM findings f WHERE f.host_id=pk.host_id AND f.status='open'
                    AND f.ecosystem=pk.ecosystem AND (f.package=pk.source_name OR f.package=pk.name)) AS vuln_count
-              FROM packages pk JOIN hosts h ON h.id=pk.host_id WHERE {' AND '.join(where)}
+              FROM packages pk JOIN hosts h ON h.id=pk.host_id
+              LEFT JOIN upstream_versions u ON u.package=pk.name AND pk.origin='local'
+              WHERE {' AND '.join(where)}
               ORDER BY pk.name, h.name LIMIT 5000"""
     return sql, p
 

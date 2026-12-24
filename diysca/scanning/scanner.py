@@ -91,15 +91,20 @@ def store_results(host_id: int, facts: HostFacts, ecosystem: str | None, repo_ve
                   (facts.os_id, facts.os_version, facts.os_pretty, facts.os_codename, facts.arch, facts.kernel,
                    ecosystem, facts.pkg_type, now, host_id))
         c.execute("DELETE FROM packages WHERE host_id=?", (host_id,))
+        repos_ok = hints.repos_complete(repo_status)
+        mapped = {str(e.get("package")) for e in settings.local_packages if isinstance(e, dict)}
+        origins = {p.name: hints.origin(p.name, p.version, p.maintainer, facts.os_version, p.name in repo_versions,
+                                        repos_ok, mapped, settings.distro_maintainers) for p in facts.packages}
         rows = [(host_id, p.name, p.version, p.arch, p.source_name, p.source_version, p.type,
-                 repo_versions.get(p.name), "", None) for p in facts.packages]
+                 repo_versions.get(p.name), "", None, p.homepage or None, p.maintainer or None, origins[p.name])
+                for p in facts.packages]
         rows += [(host_id, p.name, p.version, "", p.name, p.version, "lang", None, p.ecosystem,
-                  ", ".join(p.locations[:5])) for p in lang_pkgs]
+                  ", ".join(p.locations[:5]), None, None, None) for p in lang_pkgs]
         rows += [(host_id, m["name"], m["version"], "", m["owner"], m["version"], "apache", None, "Apache",
-                  m["path"] + (f" (package {m['owner']})" if m["owner"] else " (not from a package)"))
+                  m["path"] + (f" (package {m['owner']})" if m["owner"] else " (not from a package)"), None, None, None)
                  for m in getattr(facts, "apache", [])]
         c.executemany("""INSERT INTO packages(host_id,name,version,arch,source_name,source_version,type,repo_version,
-                           ecosystem,location) VALUES (?,?,?,?,?,?,?,?,?,?)""", rows)
+                           ecosystem,location,homepage,maintainer,origin) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""", rows)
         c.execute("DELETE FROM repos WHERE host_id=?", (host_id,))
         c.executemany("""INSERT INTO repos(host_id,kind,url,suite,components,name,file,enabled,status,error,pkg_count,fetched_at)
                          VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
@@ -118,6 +123,8 @@ def store_results(host_id: int, facts: HostFacts, ecosystem: str | None, repo_ve
             os_pkg = not cd.ecosystem
             status = "inactive" if os_pkg and hints.kernel_not_running(cd.binaries, facts.kernel) else "open"
             hint = "obsolete" if os_pkg and hints.obsolete(cd.binaries, repo_versions, repo_status) else None
+            if hint and any(origins.get(b) == "local" for b in cd.binaries):
+                hint = "local"  # installed by hand: its upstream fixes it, removing it is wrong
             c.execute("""INSERT INTO findings(host_id,package,version,source_name,ecosystem,location,binaries,osv_ids,summary,
                            vuln_id,cve,fixed_version,repo_version,fix_in_repo,severity,cvss_score,status,hint,first_seen,last_seen)
                          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
@@ -373,6 +380,13 @@ async def scan_all(client: OSVClient | None = None, host_ids: list[int] | None =
             await events.emit_async("scans.finished", host_ids=ids)
         except Exception as e:
             db.event("alert", f"after-scan alerts failed: {e}")
+        if settings.upstream_check:
+            from diysca.scanning import upstream
+            try:
+                await upstream.check_all()
+            except Exception as e:  # a lookup must never fail the scan
+                log.exception("upstream version check failed")
+                db.event("scan", f"upstream version check failed: {e}")
         if enrich == "inline":
             await enrich_nvd(ids)
         elif enrich == "background":

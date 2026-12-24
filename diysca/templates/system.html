@@ -8,7 +8,10 @@
 <p>Address <span class="mono">{{ h.address }}:{{ h.port }}</span> · user {{ h.ssh_user or 'default' }} · {{ h.connection }} ·
  arch {{ h.arch or '?' }} · kernel {{ h.kernel or '?' }} · OSV ecosystem <span class="mono">{{ h.ecosystem or '–' }}</span> ·
  groups {% for g in (h.groups or '').split(',') if g %}<span class="tag">{{ g }}</span>{% endfor %} · source {{ h.source }} · last scan {{ h.last_scan or 'never' }}</p>
-<p><a href="#repos">Repositories ({{ repos|length }})</a> · <a href="#findings">Open findings ({{ findings|length }})</a> · <a href="#packages">Installed packages ({{ pkgs|length }})</a></p>
+<p><a href="#repos">Repositories ({{ repos|length }})</a> · <a href="#findings">Open findings ({{ findings|length }})</a> · <a href="#packages">Installed packages ({{ pkgs|length }})</a>
+{%- set local = pkgs|selectattr('origin', 'equalto', 'local')|list %}{% set left = pkgs|selectattr('origin', 'equalto', 'leftover')|list %}
+{%- if local %} · <a href="/packages?host={{ h.name|urlencode }}&origin=local">Installed by hand ({{ local|length }})</a>{% endif %}
+{%- if left %} · <a href="/packages?host={{ h.name|urlencode }}&origin=leftover">Leftovers of an older release ({{ left|length }})</a>{% endif %}</p>
 <form method="post" action="/systems/{{ h.id }}/scan" class="inline"><button>Scan now</button></form>
 {% if h.kind != 'container' %}<form method="post" action="/patch/playbook" class="inline"><input type="hidden" name="host_id" value="{{ h.id }}"><button class="secondary">Patch playbook</button></form>{% endif %}
 <a class="btn secondary" href="/systems/{{ h.id }}/sbom.json">Download SBOM (CycloneDX)</a>

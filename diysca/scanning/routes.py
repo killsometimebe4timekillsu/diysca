@@ -9,7 +9,7 @@ from fastapi.responses import JSONResponse, RedirectResponse, Response
 from diysca.core import db, modules, scope
 from diysca.core.config import settings
 from diysca.core.security import safe_next
-from diysca.scanning import scanner, sources
+from diysca.scanning import scanner, sources, upstream
 from diysca.scanning.describe import action_hint, format_finding
 from diysca.scanning.feeds import SEVERITY_ORDER
 from diysca.scanning.sbom import build_sbom, sbom_json
@@ -88,8 +88,13 @@ def system_detail(request: Request, host_id: int):
 @router.get("/packages")
 def packages(request: Request):
     args = dict(request.query_params)
+    return render(request, "packages.html", rows=_packages(args), args=args, groups=all_groups())
+
+
+def _packages(args: dict) -> list[dict]:
     sql, p = package_query(args)
-    return render(request, "packages.html", rows=db.q(sql, p), args=args, groups=all_groups())
+    out = upstream.annotate(rows(db.q(sql, p)))
+    return [r for r in out if r["update_available"]] if args.get("update") else out
 
 
 @router.get("/findings")
@@ -338,9 +343,13 @@ def api_packages(request: Request):
     """Installed packages across systems.
 
     Query parameters: `name`, `version`, `host`, `group`, `os`, `eco` (`os`, `lang` or an ecosystem such as
-    `PyPI`), `vulnerable=1`, `upgradable=1` (the repos offer a newer version)."""
-    sql, p = package_query(dict(request.query_params))
-    return rows(db.q(sql, p))
+    `PyPI`), `vulnerable=1`, `upgradable=1` (the repos offer a newer version), `origin` (`local`: installed by
+    hand from a .deb/.rpm, `leftover`: left over from an older release, `any`: in none of the system's repos),
+    `update=1` (installed by hand and its upstream has a newer release).
+
+    Packages installed by hand carry `homepage`, `maintainer`, `source_url` (where to look it up),
+    `upstream_latest` and `update_available`."""
+    return _packages(dict(request.query_params))
 
 
 @router.get("/api/findings", tags=["findings"], summary="List findings")

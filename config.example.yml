@@ -125,6 +125,25 @@ base_url: https://diysca.example.org   # used for links in alerts
 # Self-hosted repositories that diysca may update when a fix is released upstream but
 # missing from your mirror (Patching > Repositories, or `diysca repo-update NAME --run`).
 # `match` = URL prefixes your hosts use for this repo's content.
+# Packages installed by hand (dpkg -i / rpm -i): in none of a system's repos and not built by the
+# distribution. The Packages page marks them "installed by hand" (filter: Origin), links their source and,
+# once a day after a scan, looks up their newest upstream release (version information only, nothing is
+# downloaded or installed). A github.com Homepage is found by itself; list the others here.
+# Packages from distro maintainers (distro_maintainers) count as leftovers of an older release instead.
+local_packages: []
+#  - package: rockpi-sata
+#    github: akgnah/rockpi-sata          # releases, else tags
+#  - package: myagent
+#    forgejo: https://git.example.com/ops/myagent
+#  - package: vendor-tool
+#    url: https://vendor.example.com/downloads/
+#    regex: 'vendor-tool_([0-9.]+)_amd64\.deb'
+#  - package: cuda-keyring
+#    ignore: true                        # known, nothing to check
+# upstream_check: true                  # needs HTTPS to api.github.com (and the other sources)
+# upstream_check_hours: 24
+# github_token: ""                      # optional: 60 lookups an hour without one
+
 repo_managers: []
 #  - name: aptly
 #    type: aptly
