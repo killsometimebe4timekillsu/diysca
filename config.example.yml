@@ -132,7 +132,7 @@ base_url: https://diysca.example.org   # used for links in alerts
 # Packages from distro maintainers (distro_maintainers) count as leftovers of an older release instead.
 local_packages: []
 #  - package: rockpi-sata
-#    github: akgnah/rockpi-sata          # releases, else tags
+#    github: akgnah/rockpi-sata          # github.com releases/tags Atom feed: no API, no token
 #  - package: myagent
 #    forgejo: https://git.example.com/ops/myagent
 #  - package: vendor-tool
@@ -140,9 +140,8 @@ local_packages: []
 #    regex: 'vendor-tool_([0-9.]+)_amd64\.deb'
 #  - package: cuda-keyring
 #    ignore: true                        # known, nothing to check
-# upstream_check: true                  # needs HTTPS to api.github.com (and the other sources)
+# upstream_check: true                  # needs HTTPS to github.com (and the other sources you list)
 # upstream_check_hours: 24
-# github_token: ""                      # optional: 60 lookups an hour without one
 
 repo_managers: []
 #  - name: aptly

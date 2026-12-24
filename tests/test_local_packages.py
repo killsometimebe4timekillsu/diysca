@@ -57,6 +57,7 @@ def test_resolve(monkeypatch):
 
 def test_versions():
     assert upstream.tag_version("v1.24.0") == "1.24.0"
+    assert upstream.tag_version("v1.24.0-rc.1") == ""
     assert upstream.tag_version("rockpi-sata-0.16") == "0.16"
     assert upstream.tag_version("release_2_3") == "2.3"
     assert upstream.upstream_part("1:1.23.0-1+rpt1") == "1.23.0"
@@ -101,14 +102,19 @@ def test_check_all_and_annotate(monkeypatch):
                                                       "regex": r"vt_([0-9.]+)_arm64\.deb"}])
     calls = []
 
+    def atom(ref, *tags):
+        return "<feed>" + "".join(f'<entry><link rel="alternate" type="text/html" '
+                                  f'href="https://github.com/{ref}/releases/tag/{t}"/></entry>' for t in tags) + "</feed>"
+
     def handler(req: httpx.Request):
         calls.append(str(req.url))
-        if req.url.path == "/repos/akgnah/rockpi-sata/releases/latest":
-            return httpx.Response(404, json={})
-        if req.url.path == "/repos/akgnah/rockpi-sata/tags":
-            return httpx.Response(200, json=[{"name": "v0.13"}, {"name": "v0.16"}, {"name": "latest"}])
-        if req.url.path == "/repos/grafana/alloy/releases/latest":
-            return httpx.Response(200, json={"tag_name": "v1.23.0"})
+        assert req.url.host != "api.github.com"  # no GitHub API (ADR-0061)
+        if req.url.path == "/akgnah/rockpi-sata/releases.atom":
+            return httpx.Response(200, text="<feed></feed>")  # no releases: the tags feed
+        if req.url.path == "/akgnah/rockpi-sata/tags.atom":
+            return httpx.Response(200, text=atom("akgnah/rockpi-sata", "v0.13", "v0.16", "v0.17-rc1"))
+        if req.url.path == "/grafana/alloy/releases.atom":
+            return httpx.Response(200, text=atom("grafana/alloy", "v1.23.0", "v1.22.2", "v1.24.0-rc.0"))
         if req.url.host == "v.example":
             return httpx.Response(200, text='<a href="vt_2.0_arm64.deb">x</a> <a href="vt_2.1_arm64.deb">y</a>')
         return httpx.Response(500)
@@ -123,6 +129,7 @@ def test_check_all_and_annotate(monkeypatch):
     assert a["rockpi-sata"]["update_available"] and a["rockpi-sata"]["source_url"] == "https://github.com/akgnah/rockpi-sata"
     assert not a["alloy"]["update_available"]
     assert a["vt"]["update_available"] and a["vt"]["source_url"] == "https://v.example/dl/"
+    assert all("api.github.com" not in u for u in calls)
     # a failing lookup keeps the last known version and records the error
     asyncio.run(upstream.check_all(transport=httpx.MockTransport(lambda r: httpx.Response(503)), force=True))
     r = db.q1("SELECT latest, error FROM upstream_versions WHERE package='alloy'")
@@ -145,3 +152,17 @@ def test_api_filter(monkeypatch):
     assert [(x["name"], x["upstream_latest"]) for x in r.json()] == [("rockpi-sata", "0.16")]
     page = c.get("/packages", params={"origin": "local"}).text
     assert "installed by hand" in page and "upstream 0.16" in page
+
+
+def test_forgejo_releases(monkeypatch):
+    monkeypatch.setattr(settings, "local_packages", [{"package": "agent", "forgejo": "https://git.example.com/ops/agent"}])
+    hid = db.x("INSERT INTO hosts(name,address) VALUES ('h','10.0.0.3')")
+    _store(hid, [Package("agent", "1.0-1", "amd64", "", "", "deb", "", "Ops <ops@example.com>")], {})
+
+    def handler(req):
+        if req.url.path == "/api/v1/repos/ops/agent/releases":
+            return httpx.Response(200, json=[{"tag_name": "v1.3.0-rc1", "prerelease": True}, {"tag_name": "v1.2.0"}])
+        return httpx.Response(404)
+
+    asyncio.run(upstream.check_all(transport=httpx.MockTransport(handler)))
+    assert db.q1("SELECT latest FROM upstream_versions WHERE package='agent'")["latest"] == "1.2.0"

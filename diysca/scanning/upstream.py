@@ -6,7 +6,7 @@ No repo of the host offers them, so apt/dnf never shows an update. Their source 
 
       local_packages:
         - package: rockpi-sata
-          github: akgnah/rockpi-sata            # releases, else tags
+          github: akgnah/rockpi-sata            # the public releases / tags feed, no API, no token
         - package: myagent
           forgejo: https://git.example.com/ops/myagent
         - package: vendor-tool
@@ -17,12 +17,15 @@ No repo of the host offers them, so apt/dnf never shows an update. Their source 
 
 * else the package's own Homepage (dpkg) / URL (rpm) when it is a github.com/<owner>/<repo> address.
 
-Only version information is read (one GET per package and day); nothing is downloaded or installed from there.
+Only version information is read (one or two GETs per package and day); nothing is downloaded or installed
+from there. GitHub is read through the public Atom feeds of github.com (releases.atom, tags.atom), not its API:
+no token, no api.github.com.
 """
 from __future__ import annotations
 
 import logging
 import re
+from html import unescape
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -34,7 +37,9 @@ from diysca.core.versions import dpkg_compare, rpm_compare
 log = logging.getLogger(__name__)
 
 _GITHUB = re.compile(r"^https?://(?:www\.)?github\.com/([\w.-]+)/([\w.-]+?)(?:\.git)?/?(?:[#?].*)?$")
-_TAG_VERSION = re.compile(r"(\d+(?:[._]\d+)*(?:[-.]?(?:rc|beta|alpha)\.?\d*)?)")
+_TAG_VERSION = re.compile(r"(\d+(?:[._]\d+)*)")
+_PRERELEASE = re.compile(r"(?i)(?:rc|beta|alpha|pre|dev|nightly)")
+_ATOM_TAG = re.compile(r'href="https?://github\.com/[^"]+/releases/tag/([^"]+)"')
 
 
 def _mapping() -> dict[str, dict]:
@@ -64,9 +69,22 @@ def resolve(package: str, homepage: str | None) -> dict | None:
 
 
 def tag_version(tag: str) -> str:
-    """v1.24.0 -> 1.24.0, rockpi-sata-0.16 -> 0.16, release_2_3 -> 2.3"""
-    m = _TAG_VERSION.search(tag or "")
+    """v1.24.0 -> 1.24.0, rockpi-sata-0.16 -> 0.16, release_2_3 -> 2.3; pre-releases (v2.0.0-rc1) -> ""."""
+    if not tag or _PRERELEASE.search(tag):
+        return ""
+    m = _TAG_VERSION.search(tag)
     return m.group(1).replace("_", ".") if m else ""
+
+
+def _best(versions) -> str:
+    found = [v for v in versions if v]
+    if not found:
+        return ""
+    best = found[0]
+    for v in found[1:]:
+        if dpkg_compare(v, best) > 0:
+            best = v
+    return best
 
 
 def upstream_part(installed: str) -> str:
@@ -88,43 +106,34 @@ def newer(latest: str | None, installed: str, pkg_type: str = "deb") -> bool:
 
 async def _latest(c: httpx.AsyncClient, spec: dict) -> str:
     kind, ref = spec["kind"], spec["ref"]
-    if kind in ("github", "forgejo"):
-        if kind == "github":
-            api, headers = f"https://api.github.com/repos/{ref}", {"Accept": "application/vnd.github+json"}
-            if settings.github_token:
-                headers["Authorization"] = f"Bearer {settings.github_token}"
-        else:
-            m = re.match(r"^(https?://[^/]+)/(.+)$", ref)
-            if not m:
-                raise ValueError(f"not a repository URL: {ref}")
-            api, headers = f"{m.group(1)}/api/v1/repos/{m.group(2)}", {}
-        r = await c.get(f"{api}/releases/latest", headers=headers)
-        if r.status_code == 200 and (v := tag_version(r.json().get("tag_name", ""))):
-            return v
-        if r.status_code not in (200, 404):
+    if kind == "github":
+        for feed in ("releases", "tags"):
+            r = await c.get(f"https://github.com/{ref}/{feed}.atom")
             r.raise_for_status()
-        r = await c.get(f"{api}/tags", params={"per_page": 30, "limit": 30}, headers=headers)
+            if v := _best(tag_version(unescape(t)) for t in _ATOM_TAG.findall(r.text)):
+                return v
+        raise ValueError("no releases or version tags")
+    if kind == "forgejo":
+        m = re.match(r"^(https?://[^/]+)/(.+)$", ref)
+        if not m:
+            raise ValueError(f"not a repository URL: {ref}")
+        api = f"{m.group(1)}/api/v1/repos/{m.group(2)}"
+        r = await c.get(f"{api}/releases", params={"limit": 30})
         r.raise_for_status()
-        found = [tag_version(t.get("name", "")) for t in r.json()]
-        found = [v for v in found if v]
-        if not found:
+        v = _best(tag_version(x.get("tag_name", "")) for x in r.json() if not x.get("prerelease"))
+        if not v:
+            r = await c.get(f"{api}/tags", params={"limit": 30})
+            r.raise_for_status()
+            v = _best(tag_version(x.get("name", "")) for x in r.json())
+        if not v:
             raise ValueError("no releases or version tags")
-        best = found[0]
-        for v in found[1:]:
-            if dpkg_compare(v, best) > 0:
-                best = v
-        return best
+        return v
     r = await c.get(ref)
     r.raise_for_status()
-    found = re.findall(spec["regex"], r.text)
-    found = [f if isinstance(f, str) else f[0] for f in found]
-    if not found:
+    found = [f if isinstance(f, str) else f[0] for f in re.findall(spec["regex"], r.text)]
+    if not (v := _best(found)):
         raise ValueError("version pattern not found on the page")
-    best = found[0]
-    for v in found[1:]:
-        if dpkg_compare(v, best) > 0:
-            best = v
-    return best
+    return v
 
 
 async def check_all(transport: httpx.AsyncBaseTransport | None = None, force: bool = False) -> int:
