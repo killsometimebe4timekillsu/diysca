@@ -45,10 +45,18 @@ CREATE TABLE IF NOT EXISTS packages (
   source_name TEXT, source_version TEXT, type TEXT,
   repo_version TEXT,                 -- newest version offered by the host's repos
   ecosystem TEXT DEFAULT '',         -- '' = OS package, else PyPI, npm, Maven, ...
-  location TEXT                      -- where a language package was found
+  location TEXT,                     -- where a language package was found
+  homepage TEXT, maintainer TEXT,    -- dpkg Homepage/Maintainer, rpm URL/Vendor
+  origin TEXT                        -- in no repo: local (installed by hand) | leftover (older release); NULL = repo
 );
 CREATE INDEX IF NOT EXISTS ix_pkg_host ON packages(host_id);
 CREATE INDEX IF NOT EXISTS ix_pkg_name ON packages(name);
+CREATE TABLE IF NOT EXISTS upstream_versions (  -- newest upstream release of packages installed by hand
+  package TEXT PRIMARY KEY,
+  kind TEXT, ref TEXT,               -- github owner/repo, forgejo URL, url + regex (scanning/upstream.py)
+  url TEXT,                          -- where a person looks it up
+  latest TEXT, checked_at TEXT, error TEXT
+);
 CREATE TABLE IF NOT EXISTS repos (
   id INTEGER PRIMARY KEY,
   host_id INTEGER NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
@@ -178,6 +186,8 @@ ADDED_COLUMNS = [
     ("findings", "epss", "REAL"),
     ("findings", "mitigation_id", "BIGINT"),
     ("findings", "hint", "TEXT"),
+    ("packages", "homepage", "TEXT"), ("packages", "maintainer", "TEXT"),
+    ("packages", "origin", "TEXT"),  # NULL = from a repo (or unknowable), local = installed by hand, leftover
     ("patch_runs", "actor", "TEXT"), ("patch_runs", "approver", "TEXT"), ("patch_runs", "approved_at", "TEXT"),
     ("patch_runs", "executor", "TEXT"), ("patch_runs", "status", "TEXT"), ("patch_runs", "hosts", "TEXT"),
     ("patch_runs", "findings", "INTEGER"), ("patch_runs", "cves", "TEXT"), ("patch_runs", "mitigation_id", "BIGINT"),

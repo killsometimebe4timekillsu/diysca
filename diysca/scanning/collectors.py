@@ -18,8 +18,8 @@ echo '{SEP}hostname'; hostname 2>/dev/null || cat /etc/hostname
 echo '{SEP}arch'; uname -m
 echo '{SEP}kernel'; uname -r
 echo '{SEP}dpkg-arch'; command -v dpkg >/dev/null && dpkg --print-architecture
-echo '{SEP}dpkg'; command -v dpkg-query >/dev/null && dpkg-query -W -f='${{Package}}\\t${{Version}}\\t${{Architecture}}\\t${{Source}}\\t${{db:Status-Status}}\\n'
-echo '{SEP}rpm'; command -v rpm >/dev/null && rpm -qa --qf '%{{NAME}}\\t%{{EPOCHNUM}}\\t%{{VERSION}}\\t%{{RELEASE}}\\t%{{ARCH}}\\t%{{SOURCERPM}}\\n'
+echo '{SEP}dpkg'; command -v dpkg-query >/dev/null && dpkg-query -W -f='${{Package}}\\t${{Version}}\\t${{Architecture}}\\t${{Source}}\\t${{db:Status-Status}}\\t${{Homepage}}\\t${{Maintainer}}\\n'
+echo '{SEP}rpm'; command -v rpm >/dev/null && rpm -qa --qf '%{{NAME}}\\t%{{EPOCHNUM}}\\t%{{VERSION}}\\t%{{RELEASE}}\\t%{{ARCH}}\\t%{{SOURCERPM}}\\t%{{URL}}\\t%{{VENDOR}}\\n'
 echo '{SEP}apk'; [ -r /lib/apk/db/installed ] && cat /lib/apk/db/installed
 echo '{SEP}apt-sources'; for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list; do [ -r "$f" ] && echo "#FILE $f" && cat "$f"; done
 echo '{SEP}apt-deb822'; for f in /etc/apt/sources.list.d/*.sources; do [ -r "$f" ] && echo "#FILE $f" && cat "$f" && echo; done
@@ -59,6 +59,8 @@ class Package:
     source_name: str = ""
     source_version: str = ""
     type: str = "deb"  # deb | rpm | apk
+    homepage: str = ""    # dpkg Homepage / rpm URL: where a package installed by hand comes from
+    maintainer: str = ""  # dpkg Maintainer / rpm Vendor
 
 
 @dataclass
@@ -143,7 +145,9 @@ def parse_dpkg(text: str) -> list[Package]:
             if m:
                 src_name = m.group(1)
                 src_ver = m.group(2) or version
-        pkgs.append(Package(name, version, arch, src_name, src_ver, "deb"))
+        homepage = parts[5].strip() if len(parts) > 5 else ""
+        maintainer = parts[6].strip() if len(parts) > 6 else ""
+        pkgs.append(Package(name, version, arch, src_name, src_ver, "deb", homepage, maintainer))
     return pkgs
 
 
@@ -167,7 +171,9 @@ def parse_rpm(text: str) -> list[Package]:
         if epoch and epoch not in ("0", "(none)"):
             full = f"{epoch}:{full}"
         src = _srpm_name(srpm) if srpm and srpm != "(none)" else name
-        pkgs.append(Package(name, full, arch, src, full, "rpm"))
+        url = parts[6].strip() if len(parts) > 6 and parts[6].strip() != "(none)" else ""
+        vendor = parts[7].strip() if len(parts) > 7 and parts[7].strip() != "(none)" else ""
+        pkgs.append(Package(name, full, arch, src, full, "rpm", url, vendor))
     return pkgs
 
 

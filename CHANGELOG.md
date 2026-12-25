@@ -6,6 +6,15 @@ GitHub; the others are on `main` and in the packages that CI builds for each com
 
 ## [Unreleased]
 
+### Added
+- Packages installed by hand from a .deb or .rpm. A package that none of the system's repos offers is now marked
+  `installed by hand`, unless the distribution built it (its maintainer is a distro address, or its version names an
+  older release): those are marked `leftover` and their findings keep the hint "remove package". Packages installed by
+  hand show where they come from (dpkg Homepage, rpm URL, or `local_packages` in config.yml) and, once a day after a
+  scan, their newest upstream release from GitHub, Forgejo/Gitea or a download page. Filters: Origin and "newer
+  upstream" on the Packages page, `origin=` and `update=1` on `/api/packages`. Their findings get the hint "update
+  from upstream" instead of "remove package".
+
 ### Fixed
 - A scan no longer blocks the web server. In `osv_mode: bulk` the advisory match of every package, and the matching in
   general, ran on the event loop: on a large system for minutes, so `/healthz` stopped answering and a liveness probe
